@@ -1,0 +1,2 @@
+import jwt from 'jsonwebtoken';
+export function requireAuth(req,res,next){const h=req.headers.authorization||'';const token=h.startsWith('Bearer ')?h.slice(7):null;if(!token)return res.status(401).json({error:'Authentication required'});try{const p=jwt.verify(token,req.app.locals.config.accessSecret);req.userId=p.sub;next();}catch{return res.status(401).json({error:'Session expired. Please sign in again.'});}}

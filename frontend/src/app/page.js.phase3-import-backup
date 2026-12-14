@@ -1,0 +1,266 @@
+﻿'use client';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import AIAssistant from '../../components/AIAssistant.js';
+
+const API = '/api/v1';
+const NAV = [
+  { label: 'Overview', type: null }, { label: 'My Day', type: 'today' },
+  { label: 'Tasks', type: 'task' }, { label: 'Goals', type: 'goal' },
+  { label: 'Projects', type: 'project' }, { label: 'Calendar', type: 'event' },
+  { label: 'Habits', type: 'habit' },
+  { label: 'AI Assistant', type: null }
+];
+const STATUSES = ['planned','in_progress','completed','paused','cancelled'];
+const PRIORITIES = ['low','medium','high','urgent'];
+const blankForm = { type: 'task', title: '', description: '', status: 'planned', priority: 'medium', dueDate: '' };
+const emptyStats = { total: 0, planned: 0, inProgress: 0, completed: 0, overdue: 0 };
+
+export default function Home() {
+  const tokenRef = useRef('');
+  const refreshPromiseRef = useRef(null);
+  const [user, setUser] = useState(null);
+  const [booting, setBooting] = useState(true);
+  const [mode, setMode] = useState('login');
+  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
+  const [items, setItems] = useState([]);
+  const [stats, setStats] = useState(emptyStats);
+  const [active, setActive] = useState('Overview');
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+  const [form, setForm] = useState(blankForm);
+  const [editingId, setEditingId] = useState(null);
+  const [showForm, setShowForm] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const setAccessToken = useCallback((value) => {
+    tokenRef.current = value || '';
+    if (value) localStorage.setItem('lifeos_token', value);
+    else localStorage.removeItem('lifeos_token');
+  }, []);
+
+  const refreshAccessToken = useCallback(async () => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    const refreshTask = (async () => {
+      const response = await fetch(`${API}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.token) {
+        throw new Error(data.error || 'Your session has expired. Please sign in again.');
+      }
+      setAccessToken(data.token);
+      return data.token;
+    })();
+    refreshPromiseRef.current = refreshTask;
+    try {
+      return await refreshTask;
+    } finally {
+      refreshPromiseRef.current = null;
+    }
+  }, [setAccessToken]);
+
+  const request = useCallback(async (path, options = {}) => {
+    const makeRequest = () => fetch(API + path, {
+      ...options,
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}),
+        ...options.headers
+      }
+    });
+
+    let response = await makeRequest();
+    const authPath = path.split('?')[0];
+    const refreshable = !['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout'].includes(authPath);
+    if (response.status === 401 && refreshable) {
+      await refreshAccessToken();
+      response = await makeRequest();
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+    return data;
+  }, [refreshAccessToken]);
+
+  const load = useCallback(async () => {
+    if (!tokenRef.current) return;
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      const nav = NAV.find((n) => n.label === active);
+      if (nav?.type && nav.type !== 'today') params.set('type', nav.type);
+      if (active === 'My Day') {
+        params.set('from', new Date(new Date().setHours(0, 0, 0, 0)).toISOString());
+        params.set('to', new Date(new Date().setHours(23, 59, 59, 999)).toISOString());
+      }
+      if (query.trim()) params.set('q', query.trim());
+      if (statusFilter) params.set('status', statusFilter);
+      if (priorityFilter) params.set('priority', priorityFilter);
+      params.set('limit', '100');
+      const [list, summary] = await Promise.all([
+        request(`/resources?${params}`),
+        request('/resources/stats')
+      ]);
+      setItems(list.items || []);
+      setStats(summary.stats || emptyStats);
+      setError('');
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [active, query, statusFilter, priorityFilter, request]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function restoreSession() {
+      try {
+        const saved = localStorage.getItem('lifeos_token');
+        if (saved) {
+          tokenRef.current = saved;
+        } else {
+          await refreshAccessToken();
+        }
+        const data = await request('/auth/me');
+        if (!cancelled) setUser(data.user);
+      } catch {
+        if (!cancelled) {
+          setAccessToken('');
+          setUser(null);
+        }
+      } finally {
+        if (!cancelled) setBooting(false);
+      }
+    }
+    restoreSession();
+    return () => { cancelled = true; };
+  }, [request, refreshAccessToken, setAccessToken]);
+
+  useEffect(() => {
+    if (user) load();
+  }, [user, load]);
+
+  async function submitAuth(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const data = await request(`/auth/${mode}`, {
+        method: 'POST',
+        body: JSON.stringify(authForm)
+      });
+      setAccessToken(data.token);
+      setUser(data.user);
+      setAuthForm({ name: '', email: '', password: '' });
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function startCreate(type = 'task') {
+    setEditingId(null);
+    setForm({ ...blankForm, type });
+    setShowForm(true);
+    setError('');
+  }
+
+  function startEdit(item) {
+    setEditingId(item._id);
+    setForm({
+      type: item.type,
+      title: item.title,
+      description: item.description || '',
+      status: item.status,
+      priority: item.priority || 'medium',
+      dueDate: item.dueDate ? new Date(item.dueDate).toISOString().slice(0, 16) : ''
+    });
+    setShowForm(true);
+  }
+
+  async function saveItem(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const payload = { ...form, dueDate: form.dueDate ? new Date(form.dueDate).toISOString() : null };
+      await request(editingId ? `/resources/${editingId}` : '/resources', {
+        method: editingId ? 'PATCH' : 'POST',
+        body: JSON.stringify(payload)
+      });
+      setShowForm(false);
+      setEditingId(null);
+      setForm(blankForm);
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function updateStatus(id, status) {
+    try {
+      await request(`/resources/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      await load();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function removeItem(id) {
+    if (!window.confirm('Delete this item permanently?')) return;
+    try {
+      await request(`/resources/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function logout() {
+    try {
+      await request('/auth/logout', { method: 'POST' });
+    } catch {
+      // Local sign-out still proceeds if the network is unavailable.
+    }
+    setAccessToken('');
+    setUser(null);
+    setItems([]);
+    setStats(emptyStats);
+    setShowForm(false);
+  }
+
+  if (booting) {
+    return <main className="auth"><section className="auth-card"><div className="brand">LIFE<span>OS</span></div><p className="muted">Restoring your secure sessionâ€¦</p></section></main>;
+  }
+
+  if (!user) return <main className="auth"><section className="auth-card"><div className="brand">LIFE<span>OS</span></div><p className="eyebrow">PERSONAL LIFE INTELLIGENCE</p><h1>{mode === 'login' ? 'Welcome back' : 'Create your workspace'}</h1><p className="muted">Your goals, plans and everyday progress in one place.</p><form onSubmit={submitAuth}>{mode === 'register' && <input placeholder="Full name" required minLength="2" value={authForm.name} onChange={e => setAuthForm({ ...authForm, name: e.target.value })} />}<input type="email" placeholder="Email address" required value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} /><input type="password" placeholder="Password (8+ characters)" minLength="8" required value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} /><button disabled={busy}>{busy ? 'Please waitâ€¦' : mode === 'login' ? 'Sign in' : 'Create account'}</button></form>{error && <p className="error">{error}</p>}<button className="link" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setError(''); }}>{mode === 'login' ? 'Create a new account' : 'I already have an account'}</button><small>Data is stored in your configured MongoDB Atlas database.</small></section></main>;
+
+  const title = active === 'Overview' ? 'Your command center' : active;
+  return <main className="app-shell">
+    <aside className="sidebar"><div className="brand">LIFE<span>OS</span></div><p className="eyebrow">WORKSPACE</p><nav>{NAV.map(n => <button key={n.label} className={`nav ${active === n.label ? 'active' : ''}`} onClick={() => { setActive(n.label); setStatusFilter(''); setPriorityFilter(''); }}>{n.label}</button>)}</nav><div className="side-bottom"><div className="user-avatar">{user.name.slice(0, 1).toUpperCase()}</div><div className="user-meta"><b>{user.name}</b><small>{user.email}</small></div><button className="ghost" onClick={logout}>Sign out</button></div></aside>
+    <section className="main"><header className="topbar"><div><p className="eyebrow">PERSONAL LIFE INTELLIGENCE</p><h1>{title}</h1><p className="muted">Plan deliberately. Track consistently. Make progress.</p></div><button onClick={() => startCreate(active === 'Overview' || active === 'My Day' ? 'task' : NAV.find(n => n.label === active)?.type || 'task')}>ï¼‹ Create new</button></header>
+      {error && <div className="error-banner">{error}<button className="ghost" onClick={() => setError('')}>Dismiss</button></div>}
+      {active === 'Overview' && <div className="stats-grid"><Stat label="Total items" value={stats.total}/><Stat label="In progress" value={stats.inProgress}/><Stat label="Completed" value={stats.completed}/><Stat label="Overdue" value={stats.overdue} danger={stats.overdue > 0}/></div>}
+      {active === 'AI Assistant' ? <AIAssistant request={request}/> : <section className="panel"><div className="panel-head"><div><h2>{active === 'Overview' ? 'All workspace items' : `${active} workspace`}</h2><p className="muted">Changes are saved to your MongoDB Atlas database.</p></div><span className="count-pill">{items.length} shown</span></div>
+        <div className="toolbar"><input aria-label="Search" placeholder="Search title or descriptionâ€¦" value={query} onChange={e => setQuery(e.target.value)}/><select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">All statuses</option>{STATUSES.map(s => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}</select><select value={priorityFilter} onChange={e => setPriorityFilter(e.target.value)}><option value="">All priorities</option>{PRIORITIES.map(p => <option key={p}>{p}</option>)}</select><button className="secondary" onClick={load}>Apply filters</button></div>
+        {showForm && <form className="editor" onSubmit={saveItem}><div className="editor-title"><h3>{editingId ? 'Edit item' : 'Create item'}</h3><button type="button" className="ghost" onClick={() => setShowForm(false)}>Close</button></div><div className="form-grid"><label>Type<select value={form.type} onChange={e => setForm({ ...form, type: e.target.value })}>{['task','goal','project','event','habit','note','memory','learning','career','wellness','finance'].map(t => <option key={t}>{t}</option>)}</select></label><label>Title<input required maxLength="180" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="Give it a clear title"/></label><label>Priority<select value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value })}>{PRIORITIES.map(p => <option key={p}>{p}</option>)}</select></label><label>Status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{STATUSES.map(s => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}</select></label><label>Due date<input type="datetime-local" value={form.dueDate} onChange={e => setForm({ ...form, dueDate: e.target.value })}/></label><label className="wide">Description<textarea rows="3" maxLength="5000" value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="Add useful detailsâ€¦"/></label></div><div className="form-actions"><button disabled={busy}>{busy ? 'Savingâ€¦' : editingId ? 'Save changes' : 'Create item'}</button></div></form>}
+        <div className="items">{loading ? <div className="empty">Loading workspaceâ€¦</div> : items.length === 0 ? <div className="empty">No items found. Create your first item or adjust the filters.</div> : items.map(item => <article className="item" key={item._id}><div className="item-main"><div className="item-title-row"><b>{item.title}</b><span className={`priority priority-${item.priority || 'medium'}`}>{item.priority || 'medium'}</span></div><small>{item.type} Â· {item.dueDate ? `Due ${new Date(item.dueDate).toLocaleString()}` : 'No due date'}</small>{item.description && <p>{item.description}</p>}</div><div className="item-actions"><select aria-label="Change status" value={item.status} onChange={e => updateStatus(item._id, e.target.value)}>{STATUSES.map(s => <option key={s} value={s}>{s.replace('_', ' ')}</option>)}</select><button className="secondary" onClick={() => startEdit(item)}>Edit</button><button className="delete" onClick={() => removeItem(item._id)}>Delete</button></div></article>)}</div>
+      </section>}
+      <footer>LifeOS Â· Approval-first personal intelligence Â· MongoDB Atlas</footer>
+    </section>
+  </main>;
+}
+
+function Stat({ label, value, danger }) {
+  return <article className={`stat-card ${danger ? 'danger' : ''}`}><small>{label}</small><strong>{value ?? 0}</strong></article>;
+}
+

@@ -1,0 +1,2 @@
+import {getConfig} from './config/env.js';import {connectDatabase} from './database/connect.js';import {createApp} from './app.js';
+try{const config=getConfig();await connectDatabase(config.mongoUri);console.log('MongoDB Atlas connected');const app=createApp(config);app.listen(config.port,()=>console.log(`LifeOS API listening on http://localhost:${config.port}`));}catch(error){console.error('LifeOS startup failed:',error.message);process.exit(1);}

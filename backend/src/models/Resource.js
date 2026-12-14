@@ -1,0 +1,4 @@
+import mongoose from 'mongoose';
+const schema=new mongoose.Schema({userId:{type:mongoose.Schema.Types.ObjectId,ref:'User',required:true,index:true},type:{type:String,enum:['task','goal','project','event','habit','note','memory','document','learning','career','wellness','finance'],required:true,index:true},title:{type:String,required:true,trim:true,maxlength:180},description:{type:String,default:'',maxlength:5000},status:{type:String,enum:['planned','in_progress','completed','paused','cancelled'],default:'planned'},priority:{type:String,enum:['low','medium','high','urgent'],default:'medium'},dueDate:{type:Date,default:null},metadata:{type:mongoose.Schema.Types.Mixed,default:{}}},{timestamps:true,versionKey:false});
+schema.index({userId:1,type:1,createdAt:-1});
+export default mongoose.models.Resource||mongoose.model('Resource',schema);
