@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import User from '../models/User.js';
+import { sendLoginOtpEmail } from '../services/email.js';
 import { requireAuth } from '../middleware/auth.js';
 
 const r = Router();
@@ -54,6 +55,39 @@ function publicUser(user) {
     timezone: user.timezone,
     language: user.language
   };
+}
+
+function hashOtp(code, secret) {
+  return createHmac('sha256', secret).update(`lifeos-login-otp:${code}`).digest('hex');
+}
+
+function clearLoginOtp(user) {
+  user.loginOtpHash = undefined;
+  user.loginOtpExpiresAt = undefined;
+  user.loginOtpAttempts = 0;
+  user.loginOtpSentAt = undefined;
+}
+
+async function createAndSendLoginOtp(user, config) {
+  const code = String(randomInt(0, 1000000)).padStart(6, '0');
+  user.loginOtpHash = hashOtp(code, config.refreshSecret);
+  user.loginOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+  user.loginOtpAttempts = 0;
+  user.loginOtpSentAt = new Date();
+  await user.save();
+  try {
+    await sendLoginOtpEmail({
+      apiKey: config.resendApiKey,
+      from: config.emailFrom,
+      to: user.email,
+      code,
+      expiresMinutes: 10
+    });
+  } catch (error) {
+    clearLoginOtp(user);
+    await user.save().catch(() => {});
+    throw error;
+  }
 }
 
 async function issueSession(user, req, res) {
@@ -110,11 +144,83 @@ r.post('/login', async (req, res, next) => {
     if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email and password.' });
 
     const user = await User.findOne({ email: parsed.data.email.toLowerCase() })
-      .select('+passwordHash +refreshSessions');
+      .select('+passwordHash +refreshSessions +loginOtpHash +loginOtpExpiresAt +loginOtpAttempts +loginOtpSentAt');
     if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
       return res.status(401).json({ error: 'Incorrect email or password.' });
     }
+
+    await createAndSendLoginOtp(user, req.app.locals.config);
+    return res.status(202).json({
+      otpRequired: true,
+      email: user.email,
+      expiresIn: 600,
+      message: 'A verification code has been sent to your email.'
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+r.post('/login/verify-otp', async (req, res, next) => {
+  try {
+    const parsed = z.object({
+      email: z.string().trim().email().max(254),
+      otp: z.string().regex(/^\d{6}$/)
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Enter the six-digit verification code.' });
+
+    const user = await User.findOne({ email: parsed.data.email.toLowerCase() })
+      .select('+refreshSessions +loginOtpHash +loginOtpExpiresAt +loginOtpAttempts');
+    if (!user || !user.loginOtpHash || !user.loginOtpExpiresAt) {
+      return res.status(401).json({ error: 'Verification code is invalid or expired. Sign in again.' });
+    }
+    if (new Date(user.loginOtpExpiresAt).getTime() <= Date.now()) {
+      clearLoginOtp(user);
+      await user.save();
+      return res.status(401).json({ error: 'Verification code expired. Sign in again to receive a new code.' });
+    }
+
+    const expected = Buffer.from(user.loginOtpHash, 'hex');
+    const supplied = Buffer.from(hashOtp(parsed.data.otp, req.app.locals.config.refreshSecret), 'hex');
+    const valid = expected.length === supplied.length && timingSafeEqual(expected, supplied);
+    if (!valid) {
+      const attempts = (user.loginOtpAttempts || 0) + 1;
+      user.loginOtpAttempts = attempts;
+      if (attempts >= 5) clearLoginOtp(user);
+      await user.save();
+      return res.status(401).json({
+        error: attempts >= 5
+          ? 'Too many incorrect codes. Sign in again to request a new code.'
+          : `Incorrect verification code. ${5 - attempts} attempts remaining.`
+      });
+    }
+
+    clearLoginOtp(user);
+    await user.save();
     return res.json(await issueSession(user, req, res));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+r.post('/login/resend-otp', async (req, res, next) => {
+  try {
+    const parsed = credentials.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Enter your email and password to resend the code.' });
+
+    const user = await User.findOne({ email: parsed.data.email.toLowerCase() })
+      .select('+passwordHash +loginOtpHash +loginOtpExpiresAt +loginOtpAttempts +loginOtpSentAt');
+    if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+      return res.status(401).json({ error: 'Unable to verify sign-in details.' });
+    }
+    const sentAt = user.loginOtpSentAt ? new Date(user.loginOtpSentAt).getTime() : 0;
+    const waitMs = 60 * 1000 - (Date.now() - sentAt);
+    if (waitMs > 0) {
+      return res.status(429).json({ error: `Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting another code.` });
+    }
+
+    await createAndSendLoginOtp(user, req.app.locals.config);
+    return res.status(202).json({ otpRequired: true, email: user.email, expiresIn: 600, message: 'A new verification code has been sent.' });
   } catch (error) {
     return next(error);
   }

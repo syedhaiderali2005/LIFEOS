@@ -84,6 +84,11 @@ export default function Home() {
   const [booting, setBooting] = useState(true);
   const [mode, setMode] = useState('login');
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
+  const [otpStep, setOtpStep] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpMessage, setOtpMessage] = useState('');
+  const [notificationOpen, setNotificationOpen] = useState(false);
+  const [notificationRead, setNotificationRead] = useState([]);
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState(EMPTY_STATS);
   const [active, setActive] = useState('Overview');
@@ -135,7 +140,7 @@ export default function Home() {
     });
     let response = await makeRequest();
     const authPath = path.split('?')[0];
-    const refreshable = !['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout'].includes(authPath);
+    const refreshable = !['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/login/verify-otp', '/auth/login/resend-otp'].includes(authPath);
     if (response.status === 401 && refreshable) {
       await refreshAccessToken();
       response = await makeRequest();
@@ -214,11 +219,140 @@ export default function Home() {
     return { today, tomorrow, weekEnd, activeItems, overdue, dueToday, dueSoon, highPriority, completed, nextUp, week };
   }, [items, now]);
 
+  const notificationItems = useMemo(() => {
+    const today = startOfDay(now);
+    const weekAhead = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    return items
+      .filter(item => !['completed', 'cancelled'].includes(item.status))
+      .map(item => {
+        const due = item.dueDate ? new Date(item.dueDate) : null;
+        let kind = '';
+        let message = '';
+        if (due && startOfDay(due) < today) {
+          kind = 'overdue'; message = 'This item is overdue.';
+        } else if (due && isSameDay(due, today)) {
+          kind = 'today'; message = 'Due today.';
+        } else if (due && due <= weekAhead) {
+          kind = 'upcoming'; message = `Due ${due.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.`;
+        } else if (['urgent', 'high'].includes(item.priority)) {
+          kind = 'priority'; message = `${capitalize(item.priority)} priority needs attention.`;
+        }
+        if (!kind) return null;
+        return {
+          id: `${kind}-${item._id}`,
+          resourceId: item._id,
+          title: item.title,
+          kind,
+          message,
+          priority: item.priority,
+          section: item.type === 'goal' ? 'Goals' : item.type === 'project' ? 'Projects' : item.type === 'event' ? 'Calendar' : 'Tasks',
+          dueTime: due ? due.getTime() : 0
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        const rank = { overdue: 0, today: 1, priority: 2, upcoming: 3 };
+        return (rank[a.kind] - rank[b.kind]) || (a.dueTime - b.dueTime);
+      })
+      .slice(0, 12);
+  }, [items, now]);
+
+  useEffect(() => {
+    if (!user || typeof window === 'undefined') return;
+    try {
+      const stored = JSON.parse(localStorage.getItem(`lifeos_notifications_read_${user.id}`) || '[]');
+      setNotificationRead(Array.isArray(stored) ? stored : []);
+    } catch {
+      setNotificationRead([]);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const urgentItems = notificationItems.filter(item => ['overdue', 'today'].includes(item.kind));
+    urgentItems.forEach(item => {
+      const dayKey = new Date().toISOString().slice(0, 10);
+      const storageKey = `lifeos_browser_notice_${user.id}_${item.resourceId}_${dayKey}`;
+      if (localStorage.getItem(storageKey)) return;
+      try {
+        const notice = new Notification(item.kind === 'overdue' ? 'LIFEOS reminder: overdue' : 'LIFEOS reminder: due today', {
+          body: `${item.title} — ${item.message}`,
+          tag: storageKey
+        });
+        notice.onclick = () => {
+          window.focus();
+          setActive(item.section);
+          notice.close();
+        };
+        localStorage.setItem(storageKey, '1');
+      } catch { /* Browser notifications are optional; in-app reminders remain available. */ }
+    });
+  }, [user, notificationItems]);
+
+  const unreadNotificationCount = notificationItems.filter(item => !notificationRead.includes(item.id)).length;
+
+  function markAllNotificationsRead() {
+    const ids = notificationItems.map(item => item.id);
+    const next = [...new Set([...notificationRead, ...ids])];
+    setNotificationRead(next);
+    if (user && typeof window !== 'undefined') localStorage.setItem(`lifeos_notifications_read_${user.id}`, JSON.stringify(next));
+  }
+
+  async function enableBrowserNotifications() {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setError('This browser does not support desktop notifications.');
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission === 'granted') {
+      setNotificationOpen(false);
+      setError('');
+      setNow(new Date());
+    } else {
+      setError('Browser notifications are blocked. You can enable them in your browser site settings.');
+    }
+  }
+
   async function submitAuth(e) {
     e.preventDefault(); setBusy(true); setError('');
     try {
       const data = await request(`/auth/${mode}`, { method: 'POST', body: JSON.stringify(authForm) });
+      if (mode === 'login' && data.otpRequired) {
+        setOtpStep(true);
+        setOtpCode('');
+        setOtpMessage(data.message || 'A verification code has been sent to your email.');
+        return;
+      }
       setAccessToken(data.token); setUser(data.user); setAuthForm({ name: '', email: '', password: '' });
+      setOtpStep(false); setOtpCode(''); setOtpMessage('');
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function verifyLoginOtp(e) {
+    e.preventDefault(); setBusy(true); setError('');
+    try {
+      const data = await request('/auth/login/verify-otp', {
+        method: 'POST',
+        body: JSON.stringify({ email: authForm.email, otp: otpCode })
+      });
+      setAccessToken(data.token);
+      setUser(data.user);
+      setAuthForm({ name: '', email: '', password: '' });
+      setOtpStep(false); setOtpCode(''); setOtpMessage('');
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function resendLoginOtp() {
+    setBusy(true); setError('');
+    try {
+      const data = await request('/auth/login/resend-otp', {
+        method: 'POST',
+        body: JSON.stringify({ email: authForm.email, password: authForm.password })
+      });
+      setOtpMessage(data.message || 'A new verification code has been sent.');
+      setOtpCode('');
     } catch (e) { setError(e.message); }
     finally { setBusy(false); }
   }
@@ -262,7 +396,7 @@ export default function Home() {
 
   if (booting) return <main className="auth-screen"><div className="auth-glow auth-glow-a"/><div className="auth-card glass-card"><div className="brand-lockup"><span className="brand-mark"><Icon name="orbit" size={22}/></span><span>LIFE<span className="brand-accent">OS</span></span></div><div className="loading-orbit"/><p className="muted">Restoring your secure workspace...</p></div></main>;
 
-  if (!user) return <main className="auth-screen"><div className="auth-glow auth-glow-a"/><div className="auth-glow auth-glow-b"/><div className="auth-layout"><section className="auth-story"><div className="brand-lockup"><span className="brand-mark"><Icon name="orbit" size={22}/></span><span>LIFE<span className="brand-accent">OS</span></span></div><div className="auth-story-copy"><span className="eyebrow-pill"><span className="pulse-dot"/> PERSONAL LIFE INTELLIGENCE</span><h1>Your life,<br/><span>in sync.</span></h1><p>One calm, intelligent space to turn your intentions into meaningful progress.</p></div><div className="auth-orb-scene"><div className="auth-orb-core"/><div className="auth-orbit orbit-one"/><div className="auth-orbit orbit-two"/><div className="auth-orbit orbit-three"/><span className="orb-caption orb-caption-one">Focus</span><span className="orb-caption orb-caption-two">Growth</span><span className="orb-caption orb-caption-three">Clarity</span></div><div className="auth-story-foot">THINK CLEARLY · LIVE INTENTIONALLY</div></section><section className="auth-card glass-card"><div className="auth-mobile-brand brand-lockup"><span className="brand-mark"><Icon name="orbit" size={22}/></span><span>LIFE<span className="brand-accent">OS</span></span></div><span className="section-kicker">YOUR PERSONAL WORKSPACE</span><h2>{mode === 'login' ? 'Welcome back' : 'Create your space'}</h2><p className="muted">{mode === 'login' ? 'Sign in to pick up where you left off.' : 'Start building a more intentional everyday.'}</p><form className="auth-form" onSubmit={submitAuth}>{mode === 'register' && <label>Full name<input autoComplete="name" placeholder="Your name" required minLength="2" value={authForm.name} onChange={e => setAuthForm({ ...authForm, name: e.target.value })}/></label>}<label>Email address<input autoComplete="email" type="email" placeholder="you@example.com" required value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })}/></label><label>Password<input autoComplete={mode === 'login' ? 'current-password' : 'new-password'} type="password" placeholder="At least 8 characters" minLength="8" required value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })}/></label><button className="button-primary auth-submit" disabled={busy}>{busy ? 'Please wait...' : mode === 'login' ? 'Sign in to LifeOS' : 'Create account'} <Icon name="arrow" size={17}/></button></form>{error && <div className="inline-error">{error}</div>}<p className="auth-switch">{mode === 'login' ? 'New to LifeOS?' : 'Already have an account?'} <button className="text-button" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setError(''); }}>{mode === 'login' ? 'Create an account' : 'Sign in'}</button></p><div className="auth-security"><Icon name="shield" size={15}/> Your personal data is protected in your configured MongoDB Atlas database.</div></section></div></main>;
+  if (!user) return <main className="auth-screen"><div className="auth-glow auth-glow-a"/><div className="auth-glow auth-glow-b"/><div className="auth-layout"><section className="auth-story"><div className="brand-lockup"><span className="brand-mark"><Icon name="orbit" size={22}/></span><span>LIFE<span className="brand-accent">OS</span></span></div><div className="auth-story-copy"><span className="eyebrow-pill"><span className="pulse-dot"/> PERSONAL LIFE INTELLIGENCE</span><h1>Your life,<br/><span>in sync.</span></h1><p>One calm, intelligent space to turn your intentions into meaningful progress.</p></div><div className="auth-orb-scene"><div className="auth-orb-core"/><div className="auth-orbit orbit-one"/><div className="auth-orbit orbit-two"/><div className="auth-orbit orbit-three"/><span className="orb-caption orb-caption-one">Focus</span><span className="orb-caption orb-caption-two">Growth</span><span className="orb-caption orb-caption-three">Clarity</span></div><div className="auth-story-foot">THINK CLEARLY · LIVE INTENTIONALLY</div></section><section className="auth-card glass-card"><div className="auth-mobile-brand brand-lockup"><span className="brand-mark"><Icon name="orbit" size={22}/></span><span>LIFE<span className="brand-accent">OS</span></span></div><span className="section-kicker">{otpStep ? 'TWO-STEP VERIFICATION' : 'YOUR PERSONAL WORKSPACE'}</span><h2>{otpStep ? 'Verify your sign-in' : mode === 'login' ? 'Welcome back' : 'Create your space'}</h2><p className="muted">{otpStep ? `Enter the six-digit code sent to ${authForm.email}.` : mode === 'login' ? 'Sign in to pick up where you left off.' : 'Start building a more intentional everyday.'}</p>{otpStep ? <form className="auth-form otp-form" onSubmit={verifyLoginOtp}><label>6-digit verification code<input autoComplete="one-time-code" inputMode="numeric" type="text" pattern="[0-9]{6}" maxLength="6" placeholder="000000" required value={otpCode} onChange={e => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}/></label>{otpMessage && <p className="otp-message">{otpMessage}</p>}<button className="button-primary auth-submit" disabled={busy || otpCode.length !== 6}>{busy ? 'Verifying...' : 'Verify and continue'} <Icon name="shield" size={17}/></button><button className="button-secondary auth-submit" type="button" disabled={busy} onClick={resendLoginOtp}>Resend verification code</button><button className="text-button otp-back" type="button" onClick={() => { setOtpStep(false); setOtpCode(''); setError(''); setOtpMessage(''); }}>Back to sign in</button></form> : <form className="auth-form" onSubmit={submitAuth}>{mode === 'register' && <label>Full name<input autoComplete="name" placeholder="Your name" required minLength="2" value={authForm.name} onChange={e => setAuthForm({ ...authForm, name: e.target.value })}/></label>}<label>Email address<input autoComplete="email" type="email" placeholder="you@example.com" required value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })}/></label><label>Password<input autoComplete={mode === 'login' ? 'current-password' : 'new-password'} type="password" placeholder="At least 8 characters" minLength="8" required value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })}/></label><button className="button-primary auth-submit" disabled={busy}>{busy ? 'Please wait...' : mode === 'login' ? 'Continue securely' : 'Create account'} <Icon name="arrow" size={17}/></button></form>}{error && <div className="inline-error" role="alert">{error}</div>}{!otpStep && <p className="auth-switch">{mode === 'login' ? 'New to LifeOS?' : 'Already have an account?'} <button className="text-button" type="button" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setOtpStep(false); setError(''); setOtpCode(''); }}>{mode === 'login' ? 'Create an account' : 'Sign in'}</button></p>}<div className="auth-security"><Icon name="shield" size={15}/> Your personal data is protected in your configured MongoDB Atlas database.</div></section></div></main>;
 
   const activeNav = NAV_GROUPS.flatMap(group => group.items).find(item => item.label === active);
   const activeType = activeNav?.type;
@@ -282,7 +416,7 @@ export default function Home() {
     </aside>
 
     <section className="main-area">
-      <header className="topbar"><div className="topbar-leading"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileMenuOpen(true)}><Icon name="menu"/></button><div className="breadcrumb"><span>Workspace</span><Icon name="chevron" size={13}/><b>{active}</b></div></div><div className="topbar-actions"><div className="live-date"><span className="live-dot"/>{now.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</div><button className="icon-button theme-toggle" onClick={() => setLightMode(value => !value)} aria-label="Toggle appearance" title="Toggle appearance"><Icon name={lightMode ? 'moon' : 'sunSmall'} size={18}/></button><button className="icon-button notification-button" aria-label="Workspace notifications" onClick={() => navigate('LifeRadar')}><Icon name="bell" size={18}/>{(derived.overdue.length > 0 || derived.dueSoon.length > 0) && <i/>}</button><div className="top-avatar">{initials(user.name)}</div></div></header>
+      <header className="topbar"><div className="topbar-leading"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileMenuOpen(true)}><Icon name="menu"/></button><div className="breadcrumb"><span>Workspace</span><Icon name="chevron" size={13}/><b>{active}</b></div></div><div className="topbar-actions"><div className="live-date"><span className="live-dot"/>{now.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</div><button className="icon-button theme-toggle" onClick={() => setLightMode(value => !value)} aria-label="Toggle appearance" title="Toggle appearance"><Icon name={lightMode ? 'moon' : 'sunSmall'} size={18}/></button><div className="notification-wrap"><button className="icon-button notification-button" aria-label="Workspace notifications" aria-expanded={notificationOpen} onClick={() => setNotificationOpen(value => !value)}><Icon name="bell" size={18}/>{unreadNotificationCount > 0 && <i/>}</button>{notificationOpen && <div className="notification-panel glass-card" role="dialog" aria-label="Personal reminders"><div className="notification-panel-head"><div><b>Reminders</b><small>{unreadNotificationCount} unread · based on your workspace</small></div><button className="text-button" type="button" onClick={markAllNotificationsRead}>Mark all read</button></div><div className="notification-list">{notificationItems.length ? notificationItems.map(item => <button type="button" className={`notification-item notification-${item.kind}`} key={item.id} onClick={() => { const next = [...new Set([...notificationRead, item.id])]; setNotificationRead(next); if (user && typeof window !== 'undefined') localStorage.setItem(`lifeos_notifications_read_${user.id}`, JSON.stringify(next)); setNotificationOpen(false); navigate(item.section); }}><span className="notification-item-dot"/><span><b>{item.title}</b><small>{item.message}</small></span>{!notificationRead.includes(item.id) && <i/>}</button>) : <div className="notification-empty"><Icon name="bell" size={22}/><b>You're all caught up</b><small>Reminders appear here when your items need attention.</small></div>}</div><div className="notification-panel-foot"><button type="button" className="button-secondary" onClick={enableBrowserNotifications}>{typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted' ? 'Desktop alerts enabled' : 'Enable desktop alerts'}</button><button type="button" className="text-link" onClick={() => { setNotificationOpen(false); navigate('LifeRadar'); }}>Open LifeRadar</button></div></div>}</div><div className="top-avatar">{initials(user.name)}</div></div></header>
 
       <div className="page-content">
         <div className="page-heading"><div><div className="eyebrow-line"><span className="eyebrow-dot"/> PERSONAL LIFE INTELLIGENCE</div><h1>{title}</h1><p>{subtitle}</p></div>{!['Growth Center', 'Life Domains'].includes(active) && <div className="heading-actions"><button className="button-primary create-button" onClick={() => startCreate()}><Icon name="plus" size={17}/> Create new</button></div>}</div>

@@ -15,7 +15,11 @@ const schema = new mongoose.Schema({
   passwordHash: { type: String, required: true, select: false },
   timezone: { type: String, default: 'Asia/Karachi' },
   language: { type: String, enum: ['en', 'ur', 'ur-Latn'], default: 'en' },
-  refreshSessions: { type: [refreshSessionSchema], default: [], select: false }
+  refreshSessions: { type: [refreshSessionSchema], default: [], select: false },
+  loginOtpHash: { type: String, default: undefined, select: false },
+  loginOtpExpiresAt: { type: Date, default: undefined, select: false },
+  loginOtpAttempts: { type: Number, default: 0, select: false },
+  loginOtpSentAt: { type: Date, default: undefined, select: false }
 }, { timestamps: true, versionKey: false });
 
 export default mongoose.models.User || mongoose.model('User', schema);

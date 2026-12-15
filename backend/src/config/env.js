@@ -33,6 +33,8 @@ export function getConfig() {
     port: Number(process.env.PORT || 5000),
     mongoUri: process.env.MONGODB_URI,
     clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:3000',
+    resendApiKey: process.env.RESEND_API_KEY || '',
+    emailFrom: process.env.EMAIL_FROM || '',
     accessSecret: process.env.JWT_ACCESS_SECRET,
     refreshSecret: process.env.JWT_REFRESH_SECRET,
     accessTtl: process.env.ACCESS_TOKEN_TTL || '15m',

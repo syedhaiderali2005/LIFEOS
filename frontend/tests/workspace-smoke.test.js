@@ -9,7 +9,7 @@ const read = (relative) => readFile(path.resolve(here, relative), 'utf8');
 
 test('main dashboard mounts the primary workspace and intelligence views', async () => {
   const page = await read('../src/app/page.js');
-  for (const label of ['Overview', 'My Day', 'Tasks', 'Goals', 'Projects', 'Calendar', 'Habits', 'LifeGraph', 'LifeTwin', 'LifePilot', 'LifeRadar', 'AI Assistant', 'Phase 5']) {
+  for (const label of ['Overview', 'My Day', 'Tasks', 'Goals', 'Projects', 'Calendar', 'Habits', 'LifeGraph', 'LifeTwin', 'LifePilot', 'LifeRadar', 'AI Assistant', 'Life Domains']) {
     assert.ok(page.includes(label), `Dashboard is missing ${label}`);
   }
   assert.ok(page.includes('<AIAssistant request={request}/>'));

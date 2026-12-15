@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
-    "check": "node --check src/server.js && node --check src/app.js && node --check src/routes/resources.js && node --check src/routes/intelligence.js && node --check src/models/ResourceRelation.js && node --check src/routes/phase5.js && node --check src/models/Phase5Entry.js && node --check src/routes/growth.js && node --check src/models/GrowthEntry.js",
+    "check": "node --check src/server.js && node --check src/routes/auth.js && node --check src/services/email.js && node --check src/app.js && node --check src/routes/resources.js && node --check src/routes/intelligence.js && node --check src/models/ResourceRelation.js && node --check src/routes/phase5.js && node --check src/models/Phase5Entry.js && node --check src/routes/growth.js && node --check src/models/GrowthEntry.js",
     "test": "node --test"
   },
   "dependencies": {
